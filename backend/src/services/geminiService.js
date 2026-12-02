@@ -1,8 +1,7 @@
-
 import AppError from '../utils/AppError.js';
 
 const API_BASE =
-  'https://generativelanguage.googleapis.com/v1beta/models';
+  '[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)';
 
 const TIMEOUT_MS = 25000;
 const MAX_ATTEMPTS = 3;
@@ -17,6 +16,67 @@ const safeCode = (value) =>
 
 const retryableStatus = (status) =>
   [408, 500, 502, 503, 504].includes(status);
+
+const isGemmaModel = (model) =>
+  typeof model === 'string' && model.toLowerCase().startsWith('gemma-');
+
+const stripMarkdownJsonFences = (raw) => {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('```')) return trimmed;
+  return trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+};
+
+function buildRequestBody(model, systemInstruction, input, responseSchema) {
+  const inputText =
+    typeof input === 'string' ? input : JSON.stringify(input);
+
+  if (isGemmaModel(model)) {
+    const schemaHint = responseSchema
+      ? `\nExpected JSON schema:\n${JSON.stringify(responseSchema)}`
+      : '';
+
+    return {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: `${systemInstruction.trim()}\n\nReturn ONLY valid raw JSON (no markdown code fences or extra explanation).${schemaHint}\n\nInput:\n${inputText}`,
+            },
+          ],
+        },
+      ],
+      generationConfig: {
+        maxOutputTokens: 2048,
+      },
+    };
+  }
+
+  const generationConfig = {
+    maxOutputTokens: 2048,
+    responseMimeType: 'application/json',
+  };
+
+  if (responseSchema) {
+    generationConfig.responseSchema = responseSchema;
+  }
+
+  return {
+    systemInstruction: {
+      parts: [{ text: systemInstruction }],
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: inputText }],
+      },
+    ],
+    generationConfig,
+  };
+}
 
 async function callModel(model, apiKey, requestBody) {
   let lastResponse;
@@ -91,12 +151,9 @@ export const generateAIJson = async ({
 }) => {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   const primaryModel =
-    process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash';
+    process.env.GEMINI_MODEL?.trim() || 'gemma-4-26b-a4b-it';
 
-  // Override this fallback in backend configuration if necessary.
-  const fallbackModel =
-    process.env.GEMINI_FALLBACK_MODEL?.trim() ||
-    'gemini-2.5-flash';
+  const fallbackModel = process.env.GEMINI_FALLBACK_MODEL?.trim();
 
   if (!apiKey) {
     throw new AppError(
@@ -113,32 +170,19 @@ export const generateAIJson = async ({
     throw new AppError('Invalid AI search input.', 400);
   }
 
-  const generationConfig = {
-    maxOutputTokens: 2048,
-    responseMimeType: 'application/json',
-  };
-
-  if (responseSchema) {
-    generationConfig.responseSchema = responseSchema;
-  }
-
-  const requestBody = {
-    systemInstruction: {
-      parts: [{ text: systemInstruction }],
-    },
-    contents: [
-      {
-        role: 'user',
-        parts: [{ text: JSON.stringify(input) }],
-      },
-    ],
-    generationConfig,
-  };
-
-  const models = [...new Set([primaryModel, fallbackModel])];
+  const models = [
+    ...new Set([primaryModel, fallbackModel].filter(Boolean)),
+  ];
   let lastStatus = 503;
 
   for (const model of models) {
+    const requestBody = buildRequestBody(
+      model,
+      systemInstruction,
+      input,
+      responseSchema
+    );
+
     let response;
 
     try {
@@ -176,7 +220,6 @@ export const generateAIJson = async ({
         providerStatus: safeCode(payload?.error?.status),
       });
 
-      // Try fallback only for temporary service errors.
       if (retryableStatus(response.status)) {
         continue;
       }
@@ -196,7 +239,6 @@ export const generateAIJson = async ({
       }
 
       if (response.status === 404) {
-        // The configured model may not be available.
         continue;
       }
 
@@ -211,7 +253,8 @@ export const generateAIJson = async ({
     if (
       payload?.promptFeedback?.blockReason ||
       !candidate ||
-      candidate.finishReason !== 'STOP'
+      (candidate.finishReason &&
+        !['STOP', 'MAX_TOKENS'].includes(candidate.finishReason))
     ) {
       console.error('[Gemini AI Search] Incomplete response', {
         model,
@@ -222,7 +265,7 @@ export const generateAIJson = async ({
       continue;
     }
 
-    const text = (candidate.content?.parts || [])
+    const rawText = (candidate.content?.parts || [])
       .filter(
         (part) =>
           part.thought !== true &&
@@ -231,6 +274,8 @@ export const generateAIJson = async ({
       .map((part) => part.text)
       .join('')
       .trim();
+
+    const text = stripMarkdownJsonFences(rawText);
 
     if (!text) {
       lastStatus = 502;
