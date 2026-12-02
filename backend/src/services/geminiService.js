@@ -1,14 +1,15 @@
 import AppError from '../utils/AppError.js';
 
-const API_BASE =
-  'https://generativelanguage.googleapis.com/v1beta/models';
-
-const DEFAULT_MODEL = 'gemini-2.5-flash';
+// Provider-agnostic client for any OpenAI-compatible chat API
+// (Groq by default; OpenRouter works by changing AI_BASE_URL).
+const DEFAULT_BASE_URL = 'https://api.groq.com/openai/v1';
+const DEFAULT_MODEL = 'openai/gpt-oss-20b';
 const TIMEOUT_MS = 25000;
 const MAX_ATTEMPTS = 3;
+const MAX_OUTPUT_TOKENS = 2048;
 
-// Only letters, digits, dot, underscore and hyphen. No slashes, no spaces.
-const MODEL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+// Letters, digits and . _ : / - (OpenRouter uses "vendor/model:free").
+const MODEL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 
 const sleep = (ms) =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -18,8 +19,6 @@ const safeCode = (value) =>
     ? value
     : 'UNKNOWN';
 
-// Provider error text is what tells FAILED_PRECONDITION causes apart
-// (region, billing, unsupported feature), so keep it in the logs.
 const safeMessage = (value) =>
   typeof value === 'string'
     ? value.replace(/\s+/g, ' ').slice(0, 300)
@@ -28,24 +27,11 @@ const safeMessage = (value) =>
 const retryableStatus = (status) =>
   [408, 500, 502, 503, 504].includes(status);
 
-// Accepts "gemini-2.5-flash", " gemini-2.5-flash ", '"gemini-2.5-flash"'
-// and "models/gemini-2.5-flash" (the form returned by the ListModels API).
-const normalizeModelName = (value) => {
-  if (typeof value !== 'string') return '';
-
-  return value
-    .trim()
-    .replace(/^["']+|["']+$/g, '')
-    .trim()
-    .replace(/^\/?models\//i, '');
-};
-
-const isGemmaModel = (model) => model.toLowerCase().startsWith('gemma-');
-
-// Gemini 2.5 Flash "thinks" by default and thinking tokens count against
-// maxOutputTokens, which can truncate the JSON. Turn thinking off for it.
-const isGemini25Flash = (model) =>
-  model.toLowerCase().startsWith('gemini-2.5-flash');
+// Removes whitespace and accidental quotes pasted into Render env values.
+const cleanEnv = (value) =>
+  typeof value === 'string'
+    ? value.trim().replace(/^["']+|["']+$/g, '').trim()
+    : '';
 
 const stripMarkdownJsonFences = (raw) => {
   const trimmed = raw.trim();
@@ -56,70 +42,91 @@ const stripMarkdownJsonFences = (raw) => {
     .trim();
 };
 
-function buildRequestBody(
+// Converts the Gemini-style schema used by aiSearchService
+// ({ type: 'OBJECT', nullable: true, ... }) to standard JSON Schema
+// that satisfies strict structured-output rules:
+// every property required, additionalProperties: false, nullable as a union.
+const toJsonSchema = (node) => {
+  if (!node || typeof node !== 'object') return node;
+
+  const baseType = String(node.type || 'object').toLowerCase();
+  const out = { type: node.nullable ? [baseType, 'null'] : baseType };
+
+  if (node.properties) {
+    out.properties = Object.fromEntries(
+      Object.entries(node.properties).map(([key, value]) => [
+        key,
+        toJsonSchema(value),
+      ])
+    );
+    out.required = Object.keys(node.properties);
+    out.additionalProperties = false;
+  }
+
+  if (node.items) out.items = toJsonSchema(node.items);
+  if (node.enum) out.enum = node.enum;
+
+  return out;
+};
+
+function buildRequestBody({
   model,
+  baseUrl,
   systemInstruction,
   input,
-  responseSchema
-) {
+  responseSchema,
+  mode,
+}) {
   const inputText =
     typeof input === 'string' ? input : JSON.stringify(input);
 
-  if (isGemmaModel(model)) {
-    const schemaHint = responseSchema
-      ? `\nExpected JSON schema:\n${JSON.stringify(responseSchema)}`
-      : '';
+  let system = systemInstruction.trim();
 
-    return {
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: `${systemInstruction.trim()}\n\nReturn ONLY valid raw JSON (no markdown code fences or extra explanation).${schemaHint}\n\nInput:\n${inputText}`,
-            },
-          ],
-        },
-      ],
-      generationConfig: {
-        maxOutputTokens: 2048,
+  const body = {
+    model,
+    temperature: 0,
+    max_tokens: MAX_OUTPUT_TOKENS,
+  };
+
+  if (mode === 'json_schema' && responseSchema) {
+    body.response_format = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'search_result',
+        strict: true,
+        schema: toJsonSchema(responseSchema),
       },
     };
+  } else {
+    // JSON object mode only guarantees valid JSON, so describe the shape.
+    body.response_format = { type: 'json_object' };
+
+    if (responseSchema) {
+      system += `\n\nReturn ONLY a raw JSON object (no markdown) matching this schema:\n${JSON.stringify(
+        toJsonSchema(responseSchema)
+      )}`;
+    } else {
+      system += '\n\nReturn ONLY a raw JSON object (no markdown).';
+    }
   }
 
-  const generationConfig = {
-    maxOutputTokens: 2048,
-    responseMimeType: 'application/json',
-  };
-
-  if (responseSchema) {
-    generationConfig.responseSchema = responseSchema;
+  // Reasoning tokens count against max_tokens, so keep reasoning short.
+  if (
+    model.toLowerCase().startsWith('openai/gpt-oss') &&
+    baseUrl.includes('groq.com')
+  ) {
+    body.reasoning_effort = 'low';
   }
 
-  if (isGemini25Flash(model)) {
-    generationConfig.thinkingConfig = { thinkingBudget: 0 };
-  }
+  body.messages = [
+    { role: 'system', content: system },
+    { role: 'user', content: inputText },
+  ];
 
-  return {
-    systemInstruction: {
-      parts: [{ text: systemInstruction }],
-    },
-    contents: [
-      {
-        role: 'user',
-        parts: [{ text: inputText }],
-      },
-    ],
-    generationConfig,
-  };
+  return body;
 }
 
-async function callModel(model, apiKey, requestBody) {
-  // `model` is already normalized and validated by the caller, so it is
-  // safe to place in the path as-is. Do NOT use encodeURIComponent here:
-  // a "models/..." value would become "models%2F..." and return 404.
-  const endpoint = `${API_BASE}/${model}:generateContent`;
-
+async function callProvider(endpoint, apiKey, model, requestBody) {
   let lastResponse;
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -134,7 +141,7 @@ async function callModel(model, apiKey, requestBody) {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
+          Authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify(requestBody),
         signal: controller.signal,
@@ -167,7 +174,7 @@ async function callModel(model, apiKey, requestBody) {
         );
       }
 
-      console.error('[Gemini AI Search] Network retry', {
+      console.error('[AI Search] Network retry', {
         attempt,
         model,
         code: safeCode(error?.cause?.code),
@@ -182,20 +189,160 @@ async function callModel(model, apiKey, requestBody) {
   return lastResponse;
 }
 
+// Returns { status: 'ok', result } | { status: 'schema_rejected' }
+// | { status: 'failed', httpStatus }. Throws only for auth errors.
+async function tryModel({
+  endpoint,
+  baseUrl,
+  apiKey,
+  model,
+  mode,
+  systemInstruction,
+  input,
+  responseSchema,
+}) {
+  const requestBody = buildRequestBody({
+    model,
+    baseUrl,
+    systemInstruction,
+    input,
+    responseSchema,
+    mode,
+  });
+
+  let response;
+
+  try {
+    response = await callProvider(
+      endpoint,
+      apiKey,
+      model,
+      requestBody
+    );
+  } catch (error) {
+    console.error('[AI Search] Model request failed', {
+      model,
+      mode,
+      statusCode: error?.statusCode || 503,
+    });
+    return { status: 'failed', httpStatus: error?.statusCode || 503 };
+  }
+
+  let payload;
+
+  try {
+    payload = await response.json();
+  } catch {
+    console.error('[AI Search] Invalid provider response', {
+      model,
+      mode,
+      httpStatus: response.status,
+    });
+    return { status: 'failed', httpStatus: 502 };
+  }
+
+  if (!response.ok) {
+    const providerError = payload?.error;
+
+    console.error('[AI Search] Provider error', {
+      model,
+      mode,
+      endpoint,
+      httpStatus: response.status,
+      providerStatus: safeCode(
+        providerError?.code ?? providerError?.type
+      ),
+      providerMessage: safeMessage(providerError?.message),
+    });
+
+    if ([401, 403].includes(response.status)) {
+      throw new AppError(
+        'AI API access was denied. Check your API configuration.',
+        503
+      );
+    }
+
+    // 400 in json_schema mode usually means the model/provider does not
+    // support strict schemas; the caller retries in json_object mode.
+    if (response.status === 400 && mode === 'json_schema') {
+      return { status: 'schema_rejected' };
+    }
+
+    return { status: 'failed', httpStatus: response.status };
+  }
+
+  const choice = payload?.choices?.[0];
+
+  if (!choice || choice.finish_reason === 'content_filter') {
+    console.error('[AI Search] Incomplete response', {
+      model,
+      mode,
+      finishReason: safeCode(choice?.finish_reason),
+    });
+    return { status: 'failed', httpStatus: 502 };
+  }
+
+  const content =
+    typeof choice.message?.content === 'string'
+      ? choice.message.content
+      : '';
+
+  const text = stripMarkdownJsonFences(content);
+
+  if (!text) {
+    console.error('[AI Search] Empty model output', {
+      model,
+      mode,
+      finishReason: safeCode(choice.finish_reason),
+      completionTokens: payload?.usage?.completion_tokens,
+    });
+    return { status: 'failed', httpStatus: 502 };
+  }
+
+  try {
+    const result = JSON.parse(text);
+
+    if (
+      result === null ||
+      typeof result !== 'object' ||
+      Array.isArray(result)
+    ) {
+      throw new Error('Unexpected JSON structure');
+    }
+
+    console.info('[AI Search] Success', {
+      model,
+      mode,
+      promptTokens: payload?.usage?.prompt_tokens,
+      completionTokens: payload?.usage?.completion_tokens,
+    });
+
+    return { status: 'ok', result };
+  } catch {
+    console.error('[AI Search] Invalid JSON output', {
+      model,
+      mode,
+      finishReason: safeCode(choice.finish_reason),
+    });
+    return { status: 'failed', httpStatus: 502 };
+  }
+}
+
 export const generateAIJson = async ({
   systemInstruction,
   input,
   responseSchema,
 }) => {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = cleanEnv(process.env.AI_API_KEY);
+  const baseUrl = (
+    cleanEnv(process.env.AI_BASE_URL) || DEFAULT_BASE_URL
+  ).replace(/\/+$/, '');
 
   const primaryModel =
-    normalizeModelName(process.env.GEMINI_MODEL) || DEFAULT_MODEL;
-  const fallbackModel = normalizeModelName(
-    process.env.GEMINI_FALLBACK_MODEL
-  );
+    cleanEnv(process.env.AI_MODEL) || DEFAULT_MODEL;
+  const fallbackModel = cleanEnv(process.env.AI_FALLBACK_MODEL);
 
-  if (!apiKey) {
+  if (!apiKey || !baseUrl.startsWith('https://')) {
     throw new AppError(
       'AI search is not configured. Please use regular search.',
       503
@@ -215,7 +362,7 @@ export const generateAIJson = async ({
   ].filter((model) => {
     if (MODEL_NAME_PATTERN.test(model)) return true;
 
-    console.error('[Gemini AI Search] Ignoring invalid model name', {
+    console.error('[AI Search] Ignoring invalid model name', {
       model,
     });
     return false;
@@ -228,120 +375,44 @@ export const generateAIJson = async ({
     );
   }
 
+  const endpoint = `${baseUrl}/chat/completions`;
+  const modes = responseSchema
+    ? ['json_schema', 'json_object']
+    : ['json_object'];
+
+  let lastStatus = 503;
+
   for (const model of models) {
-    const requestBody = buildRequestBody(
-      model,
-      systemInstruction,
-      input,
-      responseSchema
+    for (const mode of modes) {
+      const outcome = await tryModel({
+        endpoint,
+        baseUrl,
+        apiKey,
+        model,
+        mode,
+        systemInstruction,
+        input,
+        responseSchema,
+      });
+
+      if (outcome.status === 'ok') {
+        return outcome.result;
+      }
+
+      if (outcome.status === 'schema_rejected') {
+        continue; // retry same model in json_object mode
+      }
+
+      lastStatus = outcome.httpStatus;
+      break; // move on to the fallback model
+    }
+  }
+
+  if (lastStatus === 429) {
+    throw new AppError(
+      'AI usage limit reached. Please try later.',
+      429
     );
-
-    let response;
-
-    try {
-      response = await callModel(model, apiKey, requestBody);
-    } catch (error) {
-      console.error('[Gemini AI Search] Model request failed', {
-        model,
-        statusCode: error?.statusCode || 503,
-      });
-      continue;
-    }
-
-    let payload;
-
-    try {
-      payload = await response.json();
-    } catch {
-      console.error('[Gemini AI Search] Invalid provider response', {
-        model,
-        httpStatus: response.status,
-      });
-      continue;
-    }
-
-    if (!response.ok) {
-      console.error('[Gemini AI Search] Provider error', {
-        model,
-        path: `models/${model}:generateContent`,
-        httpStatus: response.status,
-        providerStatus: safeCode(payload?.error?.status),
-        providerMessage: safeMessage(payload?.error?.message),
-      });
-
-      if (response.status === 429) {
-        throw new AppError(
-          'AI usage limit reached. Please try later.',
-          429
-        );
-      }
-
-      if ([401, 403].includes(response.status)) {
-        throw new AppError(
-          'AI API access was denied. Check your API configuration.',
-          503
-        );
-      }
-
-      // Retryable (already retried), 400 and 404 are all model-specific
-      // here, so move on to the fallback model instead of giving up.
-      continue;
-    }
-
-    const candidate = payload?.candidates?.[0];
-
-    if (
-      payload?.promptFeedback?.blockReason ||
-      !candidate ||
-      (candidate.finishReason &&
-        !['STOP', 'MAX_TOKENS'].includes(candidate.finishReason))
-    ) {
-      console.error('[Gemini AI Search] Incomplete response', {
-        model,
-        finishReason: safeCode(candidate?.finishReason),
-      });
-      continue;
-    }
-
-    const rawText = (candidate.content?.parts || [])
-      .filter(
-        (part) =>
-          part.thought !== true &&
-          typeof part.text === 'string'
-      )
-      .map((part) => part.text)
-      .join('')
-      .trim();
-
-    const text = stripMarkdownJsonFences(rawText);
-
-    if (!text) {
-      console.error('[Gemini AI Search] Empty model output', {
-        model,
-        finishReason: safeCode(candidate.finishReason),
-      });
-      continue;
-    }
-
-    try {
-      const result = JSON.parse(text);
-
-      if (
-        result === null ||
-        typeof result !== 'object' ||
-        Array.isArray(result)
-      ) {
-        throw new Error('Unexpected JSON structure');
-      }
-
-      console.info('[Gemini AI Search] Success', { model });
-      return result;
-    } catch {
-      console.error('[Gemini AI Search] Invalid JSON output', {
-        model,
-        finishReason: safeCode(candidate.finishReason),
-      });
-    }
   }
 
   throw new AppError(
