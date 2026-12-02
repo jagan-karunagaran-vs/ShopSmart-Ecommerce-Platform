@@ -3,8 +3,12 @@ import AppError from '../utils/AppError.js';
 const API_BASE =
   'https://generativelanguage.googleapis.com/v1beta/models';
 
+const DEFAULT_MODEL = 'gemini-2.5-flash';
 const TIMEOUT_MS = 25000;
 const MAX_ATTEMPTS = 3;
+
+// Only letters, digits, dot, underscore and hyphen. No slashes, no spaces.
+const MODEL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 
 const sleep = (ms) =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -14,12 +18,34 @@ const safeCode = (value) =>
     ? value
     : 'UNKNOWN';
 
+// Provider error text is what tells FAILED_PRECONDITION causes apart
+// (region, billing, unsupported feature), so keep it in the logs.
+const safeMessage = (value) =>
+  typeof value === 'string'
+    ? value.replace(/\s+/g, ' ').slice(0, 300)
+    : undefined;
+
 const retryableStatus = (status) =>
   [408, 500, 502, 503, 504].includes(status);
 
-const isGemmaModel = (model) =>
-  typeof model === 'string' &&
-  model.trim().toLowerCase().startsWith('gemma-');
+// Accepts "gemini-2.5-flash", " gemini-2.5-flash ", '"gemini-2.5-flash"'
+// and "models/gemini-2.5-flash" (the form returned by the ListModels API).
+const normalizeModelName = (value) => {
+  if (typeof value !== 'string') return '';
+
+  return value
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim()
+    .replace(/^\/?models\//i, '');
+};
+
+const isGemmaModel = (model) => model.toLowerCase().startsWith('gemma-');
+
+// Gemini 2.5 Flash "thinks" by default and thinking tokens count against
+// maxOutputTokens, which can truncate the JSON. Turn thinking off for it.
+const isGemini25Flash = (model) =>
+  model.toLowerCase().startsWith('gemini-2.5-flash');
 
 const stripMarkdownJsonFences = (raw) => {
   const trimmed = raw.trim();
@@ -70,6 +96,10 @@ function buildRequestBody(
     generationConfig.responseSchema = responseSchema;
   }
 
+  if (isGemini25Flash(model)) {
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  }
+
   return {
     systemInstruction: {
       parts: [{ text: systemInstruction }],
@@ -85,9 +115,10 @@ function buildRequestBody(
 }
 
 async function callModel(model, apiKey, requestBody) {
-  const cleanModel = String(model || '').trim();
-  const cleanBase = API_BASE.trim().replace(/\/+$/, '');
-  const endpoint = `${cleanBase}/${encodeURIComponent(cleanModel)}:generateContent`;
+  // `model` is already normalized and validated by the caller, so it is
+  // safe to place in the path as-is. Do NOT use encodeURIComponent here:
+  // a "models/..." value would become "models%2F..." and return 404.
+  const endpoint = `${API_BASE}/${model}:generateContent`;
 
   let lastResponse;
 
@@ -138,7 +169,7 @@ async function callModel(model, apiKey, requestBody) {
 
       console.error('[Gemini AI Search] Network retry', {
         attempt,
-        model: cleanModel,
+        model,
         code: safeCode(error?.cause?.code),
       });
 
@@ -157,10 +188,12 @@ export const generateAIJson = async ({
   responseSchema,
 }) => {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
-  const primaryModel =
-    process.env.GEMINI_MODEL?.trim() || 'gemma-4-26b-a4b-it';
 
-  const fallbackModel = process.env.GEMINI_FALLBACK_MODEL?.trim();
+  const primaryModel =
+    normalizeModelName(process.env.GEMINI_MODEL) || DEFAULT_MODEL;
+  const fallbackModel = normalizeModelName(
+    process.env.GEMINI_FALLBACK_MODEL
+  );
 
   if (!apiKey) {
     throw new AppError(
@@ -179,8 +212,21 @@ export const generateAIJson = async ({
 
   const models = [
     ...new Set([primaryModel, fallbackModel].filter(Boolean)),
-  ];
-  let lastStatus = 503;
+  ].filter((model) => {
+    if (MODEL_NAME_PATTERN.test(model)) return true;
+
+    console.error('[Gemini AI Search] Ignoring invalid model name', {
+      model,
+    });
+    return false;
+  });
+
+  if (models.length === 0) {
+    throw new AppError(
+      'AI search is not configured. Please use regular search.',
+      503
+    );
+  }
 
   for (const model of models) {
     const requestBody = buildRequestBody(
@@ -199,8 +245,6 @@ export const generateAIJson = async ({
         model,
         statusCode: error?.statusCode || 503,
       });
-
-      lastStatus = error?.statusCode || 503;
       continue;
     }
 
@@ -213,23 +257,17 @@ export const generateAIJson = async ({
         model,
         httpStatus: response.status,
       });
-
-      lastStatus = 502;
       continue;
     }
 
     if (!response.ok) {
-      lastStatus = response.status;
-
       console.error('[Gemini AI Search] Provider error', {
         model,
+        path: `models/${model}:generateContent`,
         httpStatus: response.status,
         providerStatus: safeCode(payload?.error?.status),
+        providerMessage: safeMessage(payload?.error?.message),
       });
-
-      if (retryableStatus(response.status)) {
-        continue;
-      }
 
       if (response.status === 429) {
         throw new AppError(
@@ -245,14 +283,9 @@ export const generateAIJson = async ({
         );
       }
 
-      if (response.status === 404) {
-        continue;
-      }
-
-      throw new AppError(
-        'AI search could not process the request.',
-        502
-      );
+      // Retryable (already retried), 400 and 404 are all model-specific
+      // here, so move on to the fallback model instead of giving up.
+      continue;
     }
 
     const candidate = payload?.candidates?.[0];
@@ -267,8 +300,6 @@ export const generateAIJson = async ({
         model,
         finishReason: safeCode(candidate?.finishReason),
       });
-
-      lastStatus = 502;
       continue;
     }
 
@@ -285,7 +316,10 @@ export const generateAIJson = async ({
     const text = stripMarkdownJsonFences(rawText);
 
     if (!text) {
-      lastStatus = 502;
+      console.error('[Gemini AI Search] Empty model output', {
+        model,
+        finishReason: safeCode(candidate.finishReason),
+      });
       continue;
     }
 
@@ -305,15 +339,14 @@ export const generateAIJson = async ({
     } catch {
       console.error('[Gemini AI Search] Invalid JSON output', {
         model,
+        finishReason: safeCode(candidate.finishReason),
       });
-
-      lastStatus = 502;
     }
   }
 
   throw new AppError(
     'AI search is temporarily unavailable. Please use regular search.',
-    lastStatus >= 500 ? 503 : lastStatus
+    503
   );
 };
 
