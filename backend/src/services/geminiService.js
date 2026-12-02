@@ -1,7 +1,7 @@
 import AppError from '../utils/AppError.js';
 
 const API_BASE =
-  '[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)';
+  'https://generativelanguage.googleapis.com/v1beta/models';
 
 const TIMEOUT_MS = 25000;
 const MAX_ATTEMPTS = 3;
@@ -18,7 +18,8 @@ const retryableStatus = (status) =>
   [408, 500, 502, 503, 504].includes(status);
 
 const isGemmaModel = (model) =>
-  typeof model === 'string' && model.toLowerCase().startsWith('gemma-');
+  typeof model === 'string' &&
+  model.trim().toLowerCase().startsWith('gemma-');
 
 const stripMarkdownJsonFences = (raw) => {
   const trimmed = raw.trim();
@@ -29,7 +30,12 @@ const stripMarkdownJsonFences = (raw) => {
     .trim();
 };
 
-function buildRequestBody(model, systemInstruction, input, responseSchema) {
+function buildRequestBody(
+  model,
+  systemInstruction,
+  input,
+  responseSchema
+) {
   const inputText =
     typeof input === 'string' ? input : JSON.stringify(input);
 
@@ -79,6 +85,10 @@ function buildRequestBody(model, systemInstruction, input, responseSchema) {
 }
 
 async function callModel(model, apiKey, requestBody) {
+  const cleanModel = String(model || '').trim();
+  const cleanBase = API_BASE.trim().replace(/\/+$/, '');
+  const endpoint = `${cleanBase}/${encodeURIComponent(cleanModel)}:generateContent`;
+
   let lastResponse;
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -89,18 +99,15 @@ async function callModel(model, apiKey, requestBody) {
     );
 
     try {
-      const response = await fetch(
-        `${API_BASE}/${encodeURIComponent(model)}:generateContent`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
-          },
-          body: JSON.stringify(requestBody),
-          signal: controller.signal,
-        }
-      );
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
+      });
 
       lastResponse = response;
 
@@ -131,7 +138,7 @@ async function callModel(model, apiKey, requestBody) {
 
       console.error('[Gemini AI Search] Network retry', {
         attempt,
-        model,
+        model: cleanModel,
         code: safeCode(error?.cause?.code),
       });
 
